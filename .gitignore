@@ -1,0 +1,19 @@
+*.xcodeproj
+xcuserdata/
+DerivedData/
+.build/
+.swiftpm/
+*.xcworkspace
+.DS_Store
+
+# Generated on the runner / by XcodeGen from project.yml
+App/Info.plist
+
+# ios-builder output and signing material (never commit these)
+dist/
+*.ipa
+*.p12
+*.cer
+*.mobileprovision
+*.p8
+*.key

@@ -1,0 +1,37 @@
+# Runs the unit tests. ios-builder's own workflows (ios-build.yml / ios-share.yml, created by
+# `builder init`) only build the app, so this is the one place the tests actually execute.
+name: tests
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      # Pure-Foundation loudness module: BS.1770 meter, planner, ad marking, classifier.
+      - name: LoudnessKit tests
+        run: swift test --package-path Packages/LoudnessKit
+
+      - name: Generate Xcode project
+        run: |
+          command -v xcodegen >/dev/null || brew install xcodegen
+          xcodegen generate --spec project.yml
+
+      # App tests: playback engine paths, feed parsing, loudness controller, persistence, errors.
+      - name: App tests (iOS Simulator)
+        run: |
+          UDID=$(xcrun simctl list devices available -j \
+            | jq -r '[.devices | to_entries[] | select(.key | contains("iOS")) | .value[] | select(.name | startswith("iPhone"))][0].udid')
+          echo "Using simulator $UDID"
+          xcodebuild test \
+            -project LevelCast.xcodeproj \
+            -scheme LevelCast \
+            -destination "id=$UDID" \
+            CODE_SIGNING_ALLOWED=NO

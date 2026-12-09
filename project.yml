@@ -1,0 +1,67 @@
+# XcodeGen spec — run `xcodegen generate` (brew install xcodegen) to create LevelCast.xcodeproj.
+name: LevelCast
+options:
+  bundleIdPrefix: com.example
+  deploymentTarget:
+    iOS: "17.0"
+  createIntermediateGroups: true
+
+settings:
+  base:
+    SWIFT_VERSION: "5.0"                 # Swift 5 language mode (Xcode only accepts 4.0/4.2/5.0/6)
+    TARGETED_DEVICE_FAMILY: "1"          # iPhone
+    MARKETING_VERSION: "1.0"
+    CURRENT_PROJECT_VERSION: "1"
+
+packages:
+  LoudnessKit:
+    path: Packages/LoudnessKit
+
+targets:
+  LevelCast:
+    type: application
+    platform: iOS
+    sources:
+      - path: App
+    dependencies:
+      - package: LoudnessKit
+    info:
+      path: App/Info.plist
+      properties:
+        CFBundleDisplayName: LevelCast
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+        # Required for lock-screen / Control Center / background playback.
+        UIBackgroundModes:
+          - audio
+        NSAppTransportSecurity:
+          # Many podcast enclosures are still served over plain HTTP.
+          # Scoped to media loaded through AVFoundation; URLSession traffic stays HTTPS-only.
+          NSAllowsArbitraryLoadsForMedia: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.LevelCast
+        GENERATE_INFOPLIST_FILE: NO
+
+  LevelCastTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: Tests/LevelCastTests
+    dependencies:
+      - target: LevelCast
+      - package: LoudnessKit
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.LevelCastTests
+        GENERATE_INFOPLIST_FILE: YES
+
+schemes:
+  LevelCast:
+    build:
+      targets:
+        LevelCast: all
+    test:
+      targets:
+        - LevelCastTests
