@@ -1,0 +1,20 @@
+{
+  "project": "LevelCast",
+  "platform": "ios",
+  "github": {
+    "owner": "TGit1970",
+    "repo": "LevelCast"
+  },
+  "provider": "github",
+  "codemagic": {},
+  "bitrise": {},
+  "ios": {
+    "scheme": "LevelCast"
+  },
+  "flutter": {
+    "watch": {}
+  },
+  "reactNative": {},
+  "kmp": {},
+  "mobai": {}
+}
