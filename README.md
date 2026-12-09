@@ -4,13 +4,11 @@ An iPhone podcast player (Swift 5.9, SwiftUI, AVFoundation, iOS 17+) styled afte
 addition: **Level Ads** — ad breaks are measured with ITU-R BS.1770 / EBU R128 loudness and smoothly turned
 down to the loudness of the show around them, so you never ride the volume.
 
-> **Verification status — please read.** This project was written on a Windows machine with no Swift
-> toolchain, Xcode, or simulator. **Nothing here has been compiled or run, and none of the tests have been
-> executed.** I traced the logic and test expectations by hand, but expect to fix a handful of compiler
-> errors/warnings on first build (most likely Swift concurrency diagnostics). Start with
-> `swift test` in `Packages/LoudnessKit` (pure Foundation, fastest feedback), then build the app.
-> No Mac? See [Building without a Mac](#building-without-a-mac-ios-builder) — the first remote run is the
-> first real compile, and it's the thing that turns this status into a verified one.
+> **Verification status.** Written on a Windows machine with no Swift toolchain, then verified remotely via
+> ios-builder / GitHub Actions (macOS runner): the app **compiles** (unsigned Debug IPA) and the **LoudnessKit and app
+> unit tests pass on an iOS Simulator** (see the Actions tab). **Not verified:** behaviour on a real device
+> (background audio, lock screen / Control Center, route changes, how the ad leveling sounds on real shows) —
+> test those on your iPhone. See [Building without a Mac](#building-without-a-mac-ios-builder).
 
 ## Setup
 
