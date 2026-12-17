@@ -4,6 +4,8 @@ import SwiftUI
 /// Settings and explanation for volume leveling — the only UI that doesn't exist in Apple Podcasts.
 struct LoudnessSheet: View {
     @EnvironmentObject private var loudness: LoudnessController
+    @EnvironmentObject private var adSkip: AdSkipController
+    @EnvironmentObject private var autoDownloader: AutoDownloader
     @EnvironmentObject private var engine: PlaybackEngine
     @Environment(\.dismiss) private var dismiss
 
@@ -11,6 +13,15 @@ struct LoudnessSheet: View {
         NavigationStack {
             List {
                 explanationSection
+                Section {
+                    Toggle("Skip Ads", isOn: $adSkip.isEnabled)
+                        .onChange(of: adSkip.isEnabled) { _, _ in Haptics.selection() }
+                } footer: {
+                    Text(adSkip.isEnabled
+                         ? "Jumps past ads LevelCast knows about — the publisher's ad chapters, ads you've marked, and unmarked ads that are unmistakably louder than the show — once each. Scrub back into an ad to hear it."
+                         : "Ads play, leveled if Level Ads is on.")
+                }
+
                 Section {
                     Toggle("Level Ads", isOn: $loudness.settings.isEnabled)
                         .onChange(of: loudness.settings.isEnabled) { _, _ in Haptics.selection() }
@@ -22,11 +33,40 @@ struct LoudnessSheet: View {
                 }
 
                 if loudness.settings.isEnabled {
+                    Section {
+                        Toggle("Find Unmarked Loud Ads", isOn: $loudness.detectsLoudStretches)
+                            .onChange(of: loudness.detectsLoudStretches) { _, _ in Haptics.selection() }
+                    } footer: {
+                        Text("For shows that don't mark their ads: stretches that stay clearly louder than the show for 20 seconds or more are turned down to match it. Only unmistakable ones — steady and at least 6 dB louder — are skipped by Skip Ads; the rest are just leveled, so a wrong guess only makes a loud part of the show a little quieter.")
+                    }
                     levelSection
+                }
+                if loudness.settings.isEnabled || adSkip.isEnabled {
                     adsSection
                 }
+
+                Section {
+                    Toggle("Get New Episodes Automatically", isOn: $autoDownloader.isEnabled)
+                        .onChange(of: autoDownloader.isEnabled) { _, _ in Haptics.selection() }
+                    if autoDownloader.isEnabled {
+                        Toggle("Use Cellular Data", isOn: $autoDownloader.allowsCellular)
+                            .onChange(of: autoDownloader.allowsCellular) { _, _ in Haptics.selection() }
+                    }
+                    if let activity = autoDownloader.activity {
+                        Label(activity, systemImage: "arrow.down.circle")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
+                } footer: {
+                    Text("Downloads only the latest episode of each show you follow — if it came out in the past week and you haven't played it — on Wi-Fi, or on cellular too if you allow it (about 100–150 MB per episode; never in Low Data Mode), and finds its ads ahead of time — so it starts instantly and even the first ad is handled. Keeps up to 15 episodes; the oldest are removed automatically. Also runs in the background when iOS allows — usually while the phone is idle on Wi-Fi — but not if you swipe LevelCast away in the app switcher.")
+                }
+
+                Section {
+                    NavigationLink("Test Ad Detection Speed") { AdDetectionSpeedTestView() }
+                } header: {
+                    Text("Experimental")
+                }
             }
-            .navigationTitle("Level Ads")
+            .navigationTitle("Ads")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
@@ -48,7 +88,7 @@ struct LoudnessSheet: View {
                     Text("Ads are often mixed louder than the show. LevelCast measures loudness (in LUFS, the broadcast standard) and smoothly lowers ad breaks to match the show around them, then eases back when the show returns.")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
-                    Text("Ads are found from chapter titles and feed markers, or when you mark them: touch and hold the waveform button on the player.")
+                    Text("Ads are found from chapter titles and feed markers, or when you mark them: touch and hold the waveform button on the player. Known ads can be skipped instead.")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                 }
@@ -142,13 +182,14 @@ struct LoudnessSheet: View {
             ForEach(loudness.ads) { ad in
                 Button {
                     Haptics.selection()
+                    adSkip.allow(ad)     // the listener asked to hear it
                     engine.seek(to: max(0, ad.start - 2))
                 } label: {
                     HStack {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("\(TimeFormat.clock(ad.start)) – \(TimeFormat.clock(ad.end))")
                                 .monospacedDigit()
-                            Text(sourceLabel(ad.source)).font(.caption).foregroundStyle(.secondary)
+                            Text(label(for: ad)).font(.caption).foregroundStyle(.secondary)
                         }
                         Spacer()
                         if let gain = loudness.plan?.segments.first(where: { $0.kind == .ad && abs($0.start - ad.start) < 0.01 })?.gainDB {
@@ -186,7 +227,14 @@ struct LoudnessSheet: View {
         case .chapter: return "From chapter title"
         case .feedMarker: return "From feed marker"
         case .manual: return "Marked by you"
+        case .loudness: return "Louder than the show"
         }
+    }
+
+    private func label(for ad: AdSegment) -> String {
+        guard ad.source == .loudness else { return sourceLabel(ad.source) }
+        let skippable = loudness.skippableAds.contains { $0.start < ad.end && $0.end > ad.start }
+        return sourceLabel(ad.source) + (adSkip.isEnabled && skippable ? " · skipped" : " · leveled, not skipped")
     }
 
     private func removeManual(_ ad: AdSegment) {

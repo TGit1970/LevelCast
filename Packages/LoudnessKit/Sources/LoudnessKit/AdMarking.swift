@@ -8,6 +8,8 @@ public enum AdSource: String, Codable, Equatable, Sendable {
     case feedMarker
     /// Listener tapped "This is an ad".
     case manual
+    /// Found by `LoudStretchDetector`: steadily louder than the show. Leveled, never skipped.
+    case loudness
 }
 
 public struct AdSegment: Codable, Equatable, Hashable, Identifiable, Sendable {

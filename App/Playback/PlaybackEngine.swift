@@ -40,6 +40,10 @@ final class PlaybackEngine: ObservableObject, GainEnvelopeSink {
     @Published private(set) var rate: Float = 1.0
     @Published private(set) var queue: [Episode] = []
     @Published private(set) var sleepTimer: SleepTimerOption = .off
+    /// Getting a local copy before playing (so ad handling matches what you hear).
+    @Published private(set) var isPreparingLocalCopy = false
+    /// The current episode plays from a local file rather than a stream.
+    @Published private(set) var isPlayingLocalCopy = false
 
     static let skipForwardSeconds: TimeInterval = 30
     static let skipBackSeconds: TimeInterval = 15
@@ -48,6 +52,12 @@ final class PlaybackEngine: ObservableObject, GainEnvelopeSink {
 
     /// Resolves a downloaded copy of an episode (nil = stream).
     var localURLResolver: ((Episode) -> URL?)?
+    /// When set and there's no local copy yet, playback waits for this to fetch one (nil = stream).
+    /// Many podcast hosts insert different ads into every download; playing the copy that was
+    /// measured is what makes ad leveling and skipping line up with what you hear.
+    var localCopyPreparer: ((Episode) async -> URL?)?
+    private var prepareTask: Task<Void, Never>?
+    private var streamRequested: String?
     /// Retry scheduling seam: (attempt number starting at 1, work). Tests run the work immediately.
     var retryScheduler: (Int, @escaping @MainActor () -> Void) -> Void = { attempt, work in
         let delay = UInt64(min(pow(2.0, Double(attempt)), 10) * 1_000_000_000)   // 2 s, 4 s, 8 s
@@ -188,6 +198,10 @@ final class PlaybackEngine: ObservableObject, GainEnvelopeSink {
         wantsToPlay = false
         isPlaying = false
         backendReady = false
+        prepareTask?.cancel()
+        prepareTask = nil
+        isPreparingLocalCopy = false
+        isPlayingLocalCopy = false
         backend.unload()
         currentEpisode = nil
         position = 0
@@ -264,10 +278,42 @@ final class PlaybackEngine: ObservableObject, GainEnvelopeSink {
             fail(.audioSession(error.localizedDescription))
             return
         }
-        let url = localURLResolver?(episode) ?? episode.audioURL
+        prepareTask?.cancel()
+        prepareTask = nil
+        isPreparingLocalCopy = false
+        if let local = localURLResolver?(episode) {
+            load(url: local)
+        } else if let preparer = localCopyPreparer, streamRequested != episode.id {
+            isPreparingLocalCopy = true
+            publishNowPlaying()
+            let id = episode.id
+            prepareTask = Task { [weak self] in
+                let url = await preparer(episode)
+                guard let self, !Task.isCancelled, self.currentEpisode?.id == id, self.isPreparingLocalCopy else { return }
+                self.isPreparingLocalCopy = false
+                self.prepareTask = nil
+                self.load(url: url ?? episode.audioURL)
+            }
+        } else {
+            load(url: episode.audioURL)
+        }
+    }
+
+    private func load(url: URL) {
+        isPlayingLocalCopy = url.isFileURL
         gainEnvelope = nil
         backend.load(url: url, startPosition: position)
         publishNowPlaying()
+    }
+
+    /// Stop waiting for the local copy and stream the episode now (ad detection won't apply).
+    func streamInstead() {
+        guard let episode = currentEpisode, isPreparingLocalCopy else { return }
+        streamRequested = episode.id
+        prepareTask?.cancel()
+        prepareTask = nil
+        isPreparingLocalCopy = false
+        load(url: episode.audioURL)
     }
 
     private func fail(_ error: PlaybackError) {
@@ -312,6 +358,11 @@ final class PlaybackEngine: ObservableObject, GainEnvelopeSink {
             guard backendReady else { return }
             position = t
             persistPosition()
+
+        case .duration(let d):
+            guard d > 0, abs(d - duration) > 0.5 else { return }
+            duration = d
+            publishNowPlaying()
 
         case .transport(let playing, let buffering):
             switch state {

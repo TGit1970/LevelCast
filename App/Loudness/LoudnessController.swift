@@ -30,8 +30,21 @@ final class LoudnessController: ObservableObject {
     @Published private(set) var status: LoudnessStatus = .idle
     /// The merged ad ranges currently in effect (chapters + feed markers + manual).
     @Published private(set) var ads: [AdSegment] = []
+    /// Ads that Skip Ads may jump over: like `ads`, but without the provisional range of an
+    /// open "Ad starts now" mark (its end is only a guess).
+    @Published private(set) var skippableAds: [AdSegment] = []
     @Published private(set) var manualMarks = ManualAdMarks()
     @Published private(set) var plan: GainPlan?
+    /// Also level stretches that are steadily louder than the show, for shows that don't mark
+    /// their ads (dynamically inserted ads). Those are leveled only, never skipped.
+    @Published var detectsLoudStretches: Bool {
+        didSet {
+            guard detectsLoudStretches != oldValue else { return }
+            detectionDefaults?.set(detectsLoudStretches, forKey: Self.detectionDefaultsKey)
+            recompute()
+        }
+    }
+    static let detectionDefaultsKey = "loudness.detectLoudStretches"
 
     private let analyzer: EpisodeAnalyzing
     private let files: AnalysisFileProviding
@@ -47,16 +60,38 @@ final class LoudnessController: ObservableObject {
     private var duration: TimeInterval?
     private var profile: LoudnessProfile?
     private var metadataAds: [AdSegment] = []
+    /// Loud stretches found in the current profile (used only when `detectsLoudStretches`).
+    private var detectedAds: [AdSegment] = []
+    /// The detected stretches that are clear-cut ads (steady and far louder): these may be skipped.
+    private var clearCutAds: [AdSegment] = []
     private var markerTask: Task<Void, Never>?
     private var analysisTask: Task<Void, Never>?
+    private var detectionTask: Task<Void, Never>?
+    private let detectionDefaults: UserDefaults?
+    /// False while the episode is streamed instead of played from the measured local copy:
+    /// a stream can carry different ads at different times, so detected ranges don't apply.
+    private var playingMeasuredCopy = true
 
+    func playbackSourceChanged(isLocalCopy: Bool) {
+        guard isLocalCopy != playingMeasuredCopy else { return }
+        playingMeasuredCopy = isLocalCopy
+        recompute()
+    }
+
+    /// `detectionDefaults`: where the loud-stretch switch is stored (on by default). Without it
+    /// detection is off, which keeps tests that build their own profiles unaffected.
     init(analyzer: EpisodeAnalyzing,
          files: AnalysisFileProviding,
          profiles: LoudnessProfileStoring,
          chapters: ChapterProviding,
          marksStore: ManualMarksStoring,
          settingsStore: LoudnessSettingsStoring,
-         sink: GainEnvelopeSink) {
+         sink: GainEnvelopeSink,
+         detectionDefaults: UserDefaults? = nil) {
+        self.detectionDefaults = detectionDefaults
+        self.detectsLoudStretches = detectionDefaults.map {
+            $0.object(forKey: Self.detectionDefaultsKey) as? Bool ?? true
+        } ?? false
         self.analyzer = analyzer
         self.files = files
         self.profiles = profiles
@@ -73,14 +108,19 @@ final class LoudnessController: ObservableObject {
     func episodeChanged(_ newEpisode: Episode?) {
         markerTask?.cancel()
         analysisTask?.cancel()
+        detectionTask?.cancel()
         markerTask = nil
         analysisTask = nil
+        detectionTask = nil
+        detectedAds = []
+        clearCutAds = []
 
         episode = newEpisode
         duration = newEpisode?.duration
         profile = nil
         metadataAds = []
         ads = []
+        skippableAds = []
         plan = nil
         status = settings.isEnabled ? .idle : .off
         sink.setGainEnvelope(nil)
@@ -91,7 +131,9 @@ final class LoudnessController: ObservableObject {
             return
         }
         manualMarks = marksStore.marks(for: newEpisode.id)
-        profile = profiles.profile(for: newEpisode.id)
+        // Only a measurement of the exact local file is trusted (hosts insert different ads per download).
+        profile = files.profileKey(for: newEpisode, analysedFile: nil).flatMap { profiles.profile(for: $0) }
+        if let profile { detectLoudStretches(in: profile, for: newEpisode) }
         recompute()
 
         markerTask = Task { [weak self] in
@@ -167,12 +209,13 @@ final class LoudnessController: ObservableObject {
         analysisTask = Task { [weak self] in
             do {
                 let id = episode.id
-                let result = try await files.withAnalysisFile(for: episode) { url in
-                    try await analyzer.analyze(fileURL: url) { fraction in
+                let (result, key) = try await files.withAnalysisFile(for: episode) { url in
+                    let measured = try await analyzer.analyze(fileURL: url) { fraction in
                         Task { @MainActor [weak self] in self?.analysisProgress(fraction, episodeID: id) }
                     }
+                    return (measured, files.profileKey(for: episode, analysedFile: url))
                 }
-                self?.analysisFinished(result, for: episode)
+                self?.analysisFinished(result, key: key, for: episode)
             } catch is CancellationError {
                 self?.analysisCancelled(for: episode)
             } catch {
@@ -186,12 +229,29 @@ final class LoudnessController: ObservableObject {
         status = .analyzing(fraction)
     }
 
-    private func analysisFinished(_ result: LoudnessProfile, for analysed: Episode) {
+    private func analysisFinished(_ result: LoudnessProfile, key: String?, for analysed: Episode) {
         guard episode?.id == analysed.id else { return }
         analysisTask = nil
-        profiles.save(result, for: analysed.id)
+        if let key { profiles.save(result, for: key) }
         profile = result
+        detectLoudStretches(in: result, for: analysed)
         recompute()
+    }
+
+    /// Runs `LoudStretchDetector` off the main thread (a second or so for a long episode).
+    private func detectLoudStretches(in profile: LoudnessProfile, for target: Episode) {
+        guard detectionDefaults != nil else { return }
+        detectionTask?.cancel()
+        detectionTask = Task { [weak self] in
+            let found = await Task.detached(priority: .utility) {
+                LoudStretchDetector().detectStretches(in: profile)
+            }.value
+            guard let self, !Task.isCancelled, self.episode?.id == target.id else { return }
+            self.detectedAds = found.map(\.segment)
+            self.clearCutAds = found.filter(\.isClearCut).map(\.segment)
+            self.detectionTask = nil
+            self.recompute()
+        }
     }
 
     private func analysisCancelled(for analysed: Episode) {
@@ -207,8 +267,17 @@ final class LoudnessController: ObservableObject {
 
     /// Cheap and idempotent — called after every input change (markers, marks, settings, duration, profile).
     private func recompute() {
-        let all = metadataAds + manualMarks.effectiveSegments(duration: duration)
-        ads = AdSegment.normalize(all, duration: duration)
+        let known = metadataAds + manualMarks.effectiveSegments(duration: duration)
+        // Detected stretches that overlap a known ad are left out: the known range is more exact.
+        func unmarked(_ list: [AdSegment]) -> [AdSegment] {
+            list.filter { d in !known.contains { $0.start < d.end && $0.end > d.start } }
+        }
+        let useDetections = detectsLoudStretches && playingMeasuredCopy
+        let extra = useDetections ? unmarked(detectedAds) : []
+        ads = AdSegment.normalize(known + extra, duration: duration)
+        // Skip Ads may also jump over clear-cut detections; the rest are only leveled.
+        let extraSkippable = useDetections ? unmarked(clearCutAds) : []
+        skippableAds = AdSegment.normalize(metadataAds + manualMarks.segments + extraSkippable, duration: duration)
 
         guard settings.isEnabled else {
             plan = nil
@@ -229,6 +298,26 @@ final class LoudnessController: ObservableObject {
         plan = newPlan
         sink.setGainEnvelope(newPlan.envelope.isUnity ? nil : newPlan.envelope)
         status = (ads.isEmpty && settings.targetMode == .matchShow) ? .noAdsMarked : .active(adCount: ads.count)
+    }
+
+    /// Measures an episode that isn't playing, if it has a local copy and no measurement yet,
+    /// so its ads are known before it's played. One at a time; skips the playing episode
+    /// (that one is measured by the normal pipeline).
+    func measureAhead(_ target: Episode) async {
+        guard settings.isEnabled, target.id != episode?.id,
+              let url = files.localFileURL(for: target),
+              let key = files.profileKey(for: target, analysedFile: url),
+              profiles.profile(for: key) == nil else { return }
+        guard let measured = try? await analyzer.analyze(fileURL: url, progress: { _ in }) else { return }
+        profiles.save(measured, for: key)
+        // It may have become the playing episode meanwhile.
+        if episode?.id == target.id, profile == nil {
+            analysisTask?.cancel()
+            analysisTask = nil
+            profile = measured
+            detectLoudStretches(in: measured, for: target)
+            recompute()
+        }
     }
 
     /// Retry after a failed analysis (user-initiated).

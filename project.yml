@@ -35,6 +35,13 @@ targets:
         # Required for lock-screen / Control Center / background playback.
         UIBackgroundModes:
           - audio
+          # Background feed refresh and new-episode download (BackgroundTasks.swift).
+          - fetch
+          - processing
+        BGTaskSchedulerPermittedIdentifiers:
+          - com.example.LevelCast.refresh
+          - com.example.LevelCast.download
+        NSSpeechRecognitionUsageDescription: LevelCast transcribes episodes on your iPhone to find ads. Audio never leaves the device.
         NSAppTransportSecurity:
           # Many podcast enclosures are still served over plain HTTP.
           # Scoped to media loaded through AVFoundation; URLSession traffic stays HTTPS-only.

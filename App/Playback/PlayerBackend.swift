@@ -5,6 +5,8 @@ enum PlayerBackendEvent: Equatable {
     /// Item is loaded, seeked to its start position, and ready to play.
     case ready(duration: TimeInterval?)
     case time(TimeInterval)
+    /// The item's duration became known or changed after `.ready` (common with streamed MP3s).
+    case duration(TimeInterval)
     /// Reflects the player's actual transport state (AVPlayer.timeControlStatus).
     case transport(isPlaying: Bool, isBuffering: Bool)
     case ended

@@ -25,11 +25,19 @@ enum DownloadState: Equatable {
 /// What the loudness pipeline needs from the file layer.
 @MainActor
 protocol AnalysisFileProviding: AnyObject {
-    /// A permanent local copy (user download), if any.
+    /// A local copy (user download or playback copy), if any.
     func localFileURL(for episode: Episode) -> URL?
     /// Runs `body` with a readable local file for the episode: the user's download if present,
-    /// otherwise a temporary copy that is deleted afterwards.
+    /// otherwise a playback copy (downloaded now if needed, and kept so playback uses the same bytes).
     func withAnalysisFile<T>(for episode: Episode, _ body: (URL) async throws -> T) async throws -> T
+    /// Key under which a loudness profile of this episode is stored. Many hosts insert different
+    /// ads into every download, so a profile is only valid for the exact file it was measured on:
+    /// `analysedFile` (or the current local copy when nil). Nil when there is no local copy.
+    func profileKey(for episode: Episode, analysedFile: URL?) -> String?
+}
+
+extension AnalysisFileProviding {
+    func profileKey(for episode: Episode, analysedFile: URL?) -> String? { episode.id }
 }
 
 @MainActor
@@ -41,6 +49,9 @@ final class DownloadManager: ObservableObject, AnalysisFileProviding {
     private let directory: URL
     private let tempDirectory: URL
     private let defaults: UserDefaults
+    /// Playback copies: downloaded for measuring and kept, so what plays is what was measured.
+    static let maxPlaybackCopies = 15
+    private var copyTasks: [String: Task<URL, Error>] = [:]
     private static let indexKey = "downloads.index.v1"
     /// episode id → file name inside `directory`
     private var index: [String: String]
@@ -53,7 +64,10 @@ final class DownloadManager: ObservableObject, AnalysisFileProviding {
         let support = (try? fm.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)) ?? fm.temporaryDirectory
         // Resolve everything into locals first so no stored property is read before all are initialised.
         var downloadsDir = directory ?? support.appendingPathComponent("Downloads", isDirectory: true)
-        let analysisDir = tempDirectory ?? fm.temporaryDirectory.appendingPathComponent("AnalysisCopies", isDirectory: true)
+        let caches = (try? fm.url(for: .cachesDirectory, in: .userDomainMask, appropriateFor: nil, create: true)) ?? fm.temporaryDirectory
+        let analysisDir = tempDirectory ?? caches.appendingPathComponent("PlaybackCopies", isDirectory: true)
+        // Copies from older builds were deleted after measuring; nothing to migrate.
+        try? fm.removeItem(at: fm.temporaryDirectory.appendingPathComponent("AnalysisCopies", isDirectory: true))
 
         let saved = defaults.dictionary(forKey: Self.indexKey) as? [String: String] ?? [:]
         // Drop index entries whose files disappeared (user cleared storage, OS purge, …).
@@ -83,9 +97,49 @@ final class DownloadManager: ObservableObject, AnalysisFileProviding {
     }
 
     func localFileURL(for episode: Episode) -> URL? {
-        guard let name = index[episode.id] else { return nil }
-        let url = directory.appendingPathComponent(name)
-        return FileManager.default.fileExists(atPath: url.path) ? url : nil
+        if let name = index[episode.id] {
+            let url = directory.appendingPathComponent(name)
+            if FileManager.default.fileExists(atPath: url.path) { return url }
+        }
+        let copy = tempDirectory.appendingPathComponent(Self.fileName(for: episode))
+        return FileManager.default.fileExists(atPath: copy.path) ? copy : nil
+    }
+
+    func profileKey(for episode: Episode, analysedFile: URL?) -> String? {
+        guard let file = analysedFile ?? localFileURL(for: episode),
+              let size = (try? FileManager.default.attributesOfItem(atPath: file.path))?[.size] as? NSNumber
+        else { return nil }
+        return "\(episode.id)#\(size.int64Value)"
+    }
+
+    /// A local copy to play and measure: the user's download, an existing playback copy, or a
+    /// new playback copy (one shared download however many callers ask). Nil if it can't be fetched.
+    func preparePlaybackCopy(for episode: Episode) async -> URL? {
+        try? await playbackCopy(for: episode)
+    }
+
+    private func playbackCopy(for episode: Episode) async throws -> URL {
+        if let local = localFileURL(for: episode) { return local }
+        if let running = copyTasks[episode.id] { return try await running.value }
+        let destination = tempDirectory.appendingPathComponent(Self.fileName(for: episode))
+        let task = Task { @MainActor [weak self] () -> URL in
+            guard let self else { throw CancellationError() }
+            try await self.fetch(episode.audioURL, to: destination)
+            self.prunePlaybackCopies(keeping: destination)
+            return destination
+        }
+        copyTasks[episode.id] = task
+        defer { copyTasks[episode.id] = nil }
+        return try await task.value
+    }
+
+    private func prunePlaybackCopies(keeping: URL) {
+        let fm = FileManager.default
+        guard let files = try? fm.contentsOfDirectory(at: tempDirectory, includingPropertiesForKeys: [.contentModificationDateKey]) else { return }
+        let dated = files.filter { $0 != keeping }.map { url in
+            (url, (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast)
+        }.sorted { $0.1 > $1.1 }
+        for (url, _) in dated.dropFirst(Self.maxPlaybackCopies - 1) { try? fm.removeItem(at: url) }
     }
 
     // MARK: Actions
@@ -97,7 +151,15 @@ final class DownloadManager: ObservableObject, AnalysisFileProviding {
 
         let name = Self.fileName(for: episode)
         let destination = directory.appendingPathComponent(name)
-        try await fetch(episode.audioURL, to: destination)
+        let copy = tempDirectory.appendingPathComponent(name)
+        if FileManager.default.fileExists(atPath: copy.path) {
+            // Keep the very bytes already played and measured (ads included), so the saved
+            // loudness measurement stays valid.
+            do { try FileManager.default.moveItem(at: copy, to: destination) }
+            catch { throw DownloadError.fileSystem(error.localizedDescription) }
+        } else {
+            try await fetch(episode.audioURL, to: destination)
+        }
         index[episode.id] = name
         downloadedIDs.insert(episode.id)
         defaults.set(index, forKey: Self.indexKey)
@@ -113,13 +175,7 @@ final class DownloadManager: ObservableObject, AnalysisFileProviding {
     }
 
     func withAnalysisFile<T>(for episode: Episode, _ body: (URL) async throws -> T) async throws -> T {
-        if let local = localFileURL(for: episode) {
-            return try await body(local)
-        }
-        let temp = tempDirectory.appendingPathComponent(Self.fileName(for: episode))
-        try await fetch(episode.audioURL, to: temp)
-        defer { try? FileManager.default.removeItem(at: temp) }
-        return try await body(temp)
+        try await body(try await playbackCopy(for: episode))
     }
 
     // MARK: Internals

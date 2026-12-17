@@ -5,10 +5,13 @@ import SwiftUI
 struct NowPlayingView: View {
     @EnvironmentObject private var engine: PlaybackEngine
     @EnvironmentObject private var loudness: LoudnessController
+    @EnvironmentObject private var adSkip: AdSkipController
     @EnvironmentObject private var library: LibraryStore
 
     @State private var showLoudness = false
     @State private var showQueue = false
+    /// Time under the finger while scrubbing (nil when not dragging).
+    @State private var scrubTime: TimeInterval?
 
     var body: some View {
         Group {
@@ -53,17 +56,28 @@ struct NowPlayingView: View {
                 errorBanner(error)
             }
 
+            if engine.isPreparingLocalCopy {
+                preparingBanner
+            }
+
+            if let notice = adSkip.lastSkip {
+                skipNotice(notice)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+            }
+
             VStack(spacing: 4) {
                 Scrubber(
                     position: engine.position,
                     duration: engine.duration,
                     markers: loudness.settings.isEnabled ? loudness.ads : [],
-                    onSeek: { engine.seek(to: $0) }
+                    onSeek: { engine.seek(to: $0) },
+                    onScrub: { scrubTime = $0 }
                 )
+                let shownTime = scrubTime ?? engine.position
                 HStack {
-                    Text(TimeFormat.clock(engine.position))
+                    Text(TimeFormat.clock(shownTime))
                     Spacer()
-                    Text(TimeFormat.remaining(engine.duration - engine.position))
+                    Text(TimeFormat.remaining(engine.duration - shownTime))
                 }
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(.secondary)
@@ -76,6 +90,7 @@ struct NowPlayingView: View {
             Spacer(minLength: 12)
         }
         .padding(.horizontal, 28)
+        .animation(.easeOut(duration: 0.25), value: adSkip.lastSkip)
         .background(
             LinearGradient(colors: [Color.podcastsPurple.opacity(0.22), Color(.systemBackground)], startPoint: .top, endPoint: .center)
                 .ignoresSafeArea()
@@ -117,6 +132,47 @@ struct NowPlayingView: View {
         .padding(10)
         .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .accessibilityElement(children: .combine)
+    }
+
+    private var preparingBanner: some View {
+        HStack(spacing: 10) {
+            ProgressView().controlSize(.small)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Downloading episode…").font(.footnote.weight(.semibold))
+                Text("So ad leveling and skipping match what you hear.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button("Stream Now") {
+                Haptics.tap()
+                engine.streamInstead()
+            }
+            .font(.footnote.weight(.semibold))
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+        }
+        .padding(.horizontal, 12).padding(.vertical, 8)
+        .background(Color.podcastsPurple.opacity(0.12), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+
+    private func skipNotice(_ notice: AdSkipController.SkipNotice) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "forward.end.fill").foregroundStyle(.orange)
+            Text("Skipped \(TimeFormat.clock(notice.ad.duration)) ad")
+                .font(.footnote.weight(.semibold))
+            Spacer()
+            Button("Undo") {
+                Haptics.tap()
+                adSkip.undoLastSkip()
+            }
+            .font(.footnote.weight(.semibold))
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+        }
+        .padding(.horizontal, 12).padding(.vertical, 8)
+        .background(Color.orange.opacity(0.14), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Skipped an ad")
     }
 
     private var transportControls: some View {
@@ -229,7 +285,8 @@ struct NowPlayingView: View {
                     }
                 }
             }
-            Button("Level Ads Settings…", systemImage: "slider.horizontal.3") { showLoudness = true }
+            Toggle("Skip Ads", systemImage: "forward.end", isOn: $adSkip.isEnabled)
+            Button("Ad Settings…", systemImage: "slider.horizontal.3") { showLoudness = true }
         } label: {
             Image(systemName: loudness.settings.isEnabled ? "waveform.circle.fill" : "waveform.circle")
                 .font(.title3)
@@ -271,6 +328,8 @@ struct Scrubber: View {
     let duration: TimeInterval
     var markers: [AdSegment] = []
     let onSeek: (TimeInterval) -> Void
+    /// Reports the time under the finger while dragging, then nil when the drag ends.
+    var onScrub: ((TimeInterval?) -> Void)? = nil
 
     @State private var dragFraction: Double?
 
@@ -295,15 +354,20 @@ struct Scrubber: View {
             }
             .frame(maxHeight: .infinity)
             .contentShape(Rectangle())
-            .gesture(
+            // High priority so the sheet's swipe-to-dismiss can't take the drag away.
+            .highPriorityGesture(
                 DragGesture(minimumDistance: 0)
                     .onChanged { value in
+                        guard width > 0 else { return }
                         if dragFraction == nil { Haptics.tap() }
-                        dragFraction = min(max(value.location.x / width, 0), 1)
+                        let f = min(max(value.location.x / width, 0), 1)
+                        dragFraction = f
+                        if duration > 0 { onScrub?(f * duration) }
                     }
                     .onEnded { value in
-                        let f = min(max(value.location.x / width, 0), 1)
+                        let f = width > 0 ? min(max(value.location.x / width, 0), 1) : 0
                         dragFraction = nil
+                        onScrub?(nil)
                         if duration > 0 { onSeek(f * duration) }
                     }
             )

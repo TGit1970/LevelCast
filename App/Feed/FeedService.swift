@@ -44,7 +44,17 @@ struct FeedService {
     }
 
     func loadFeed(from url: URL) async throws -> ParsedFeed {
-        var request = URLRequest(url: url, cachePolicy: .reloadRevalidatingCacheData, timeoutInterval: 20)
+        // Fetch over https even when a directory listed the feed as http (App Transport Security
+        // blocks plain-HTTP requests). The original URL stays the show's identity.
+        var fetchURL = url
+        if url.scheme?.lowercased() == "http",
+           var components = URLComponents(url: url, resolvingAgainstBaseURL: false) {
+            components.scheme = "https"
+            fetchURL = components.url ?? url
+        }
+        // Always ask the server: with the default cache policy URLSession may serve a feed
+        // from its HTTP cache for hours, so new episodes didn't show up on refresh.
+        var request = URLRequest(url: fetchURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
         request.setValue("application/rss+xml, application/xml, text/xml;q=0.9, */*;q=0.5", forHTTPHeaderField: "Accept")
 
         let data: Data

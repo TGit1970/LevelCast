@@ -15,7 +15,12 @@ final class AVPlayerBackend: PlayerBackend {
     private let player = AVPlayer()
     private var item: AVPlayerItem?
     private var itemObservation: NSKeyValueObservation?
+    private var durationObservation: NSKeyValueObservation?
     private var transportObservation: NSKeyValueObservation?
+    /// Set while a seek is in flight, so periodic ticks don't report the old position and
+    /// make the scrubber snap back before the seek lands.
+    private var seekTarget: TimeInterval?
+    private var seekGeneration = 0
     private var timeToken: Any?
     private var notificationTokens: [NSObjectProtocol] = []
 
@@ -24,6 +29,8 @@ final class AVPlayerBackend: PlayerBackend {
     private var pendingStart: TimeInterval = 0
     private var envelope: GainEnvelope?
     private var usesVolumeFallback = false
+    /// Fires exactly at each gain change while `player.volume` drives the gain.
+    private var boundaryToken: Any?
 
     init() {
         // Lets AVPlayer buffer enough to avoid stutter on slow networks (it reports `.buffering` meanwhile).
@@ -65,6 +72,13 @@ final class AVPlayerBackend: PlayerBackend {
         itemObservation = newItem.observe(\.status, options: [.new]) { [weak self] observed, _ in
             Task { @MainActor in self?.itemStatusChanged(observed, generation: generation) }
         }
+        durationObservation = newItem.observe(\.duration, options: [.new]) { [weak self] observed, _ in
+            Task { @MainActor in
+                guard let self, generation == self.loadGeneration, observed === self.item else { return }
+                let d = observed.duration.seconds
+                if d.isFinite, d > 0 { self.onEvent?(.duration(d)) }
+            }
+        }
 
         let center = NotificationCenter.default
         notificationTokens = [
@@ -90,11 +104,19 @@ final class AVPlayerBackend: PlayerBackend {
     }
 
     func seek(to time: TimeInterval) {
-        let target = CMTime(seconds: max(0, time), preferredTimescale: 600)
-        player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] finished in
-            guard finished else { return }
+        let clamped = max(0, time)
+        seekGeneration += 1
+        let generation = seekGeneration
+        seekTarget = clamped
+        // A little tolerance keeps seeks in streamed MP3s fast; exact (zero) tolerance can make
+        // AVPlayer read the file from the start, which looks like the scrubber "not working".
+        let tolerance = CMTime(seconds: 0.5, preferredTimescale: 600)
+        player.seek(to: CMTime(seconds: clamped, preferredTimescale: 600),
+                    toleranceBefore: tolerance, toleranceAfter: tolerance) { [weak self] _ in
             Task { @MainActor in
-                guard let self else { return }
+                guard let self, generation == self.seekGeneration else { return }
+                self.seekTarget = nil
+                self.updateFallbackVolume(at: self.currentTime)
                 self.onEvent?(.time(self.currentTime))
             }
         }
@@ -107,12 +129,16 @@ final class AVPlayerBackend: PlayerBackend {
 
     func unload() {
         itemObservation = nil
+        durationObservation = nil
+        seekTarget = nil
+        seekGeneration += 1
         for token in notificationTokens { NotificationCenter.default.removeObserver(token) }
         notificationTokens = []
         player.pause()
         player.replaceCurrentItem(with: nil)
         item = nil
         usesVolumeFallback = false
+        removeBoundaryObserver()
         player.volume = 1
         mixGeneration += 1
     }
@@ -154,9 +180,8 @@ final class AVPlayerBackend: PlayerBackend {
     private func handleTick(_ time: CMTime) {
         let t = time.seconds
         guard t.isFinite else { return }
-        if usesVolumeFallback, let envelope {
-            player.volume = Float(min(1, envelope.gain(at: t)))
-        }
+        updateFallbackVolume(at: t)
+        guard seekTarget == nil else { return }   // the engine already shows the seek target
         onEvent?(.time(max(0, t)))
     }
 
@@ -165,10 +190,19 @@ final class AVPlayerBackend: PlayerBackend {
         mixGeneration += 1
         let generation = mixGeneration
 
+        removeBoundaryObserver()
         guard let envelope else {
             item.audioMix = nil
             usesVolumeFallback = false
             player.volume = 1
+            return
+        }
+
+        // AVAudioMix is only honoured for local files; on a streamed (http) item AVPlayer
+        // silently ignores it and ads played at full volume. Streamed items use the volume path.
+        if let url = (item.asset as? AVURLAsset)?.url, !url.isFileURL {
+            item.audioMix = nil
+            useVolumeFallback(envelope)
             return
         }
 
@@ -200,8 +234,41 @@ final class AVPlayerBackend: PlayerBackend {
             } catch {
                 guard generation == mixGeneration else { return }
                 item.audioMix = nil
-                usesVolumeFallback = true
+                useVolumeFallback(envelope)
             }
         }
+    }
+
+    /// Drives the gain with `player.volume`: set exactly at every gain change by a boundary
+    /// observer (so an ad is turned down the moment it starts), and kept up to date by the
+    /// 4 Hz tick and after every seek.
+    private func useVolumeFallback(_ envelope: GainEnvelope) {
+        usesVolumeFallback = true
+        removeBoundaryObserver()
+        var times: [NSValue] = []
+        for ramp in envelope.ramps {
+            for t in [ramp.start, (ramp.start + ramp.end) / 2, ramp.end] where t > 0 {
+                times.append(NSValue(time: CMTime(seconds: t, preferredTimescale: 600)))
+            }
+        }
+        if !times.isEmpty {
+            boundaryToken = player.addBoundaryTimeObserver(forTimes: times, queue: .main) { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.updateFallbackVolume(at: self.currentTime)
+                }
+            }
+        }
+        updateFallbackVolume(at: currentTime)
+    }
+
+    private func updateFallbackVolume(at t: TimeInterval) {
+        guard usesVolumeFallback, let envelope else { return }
+        player.volume = Float(min(1, max(0, envelope.gain(at: t))))
+    }
+
+    private func removeBoundaryObserver() {
+        if let boundaryToken { player.removeTimeObserver(boundaryToken) }
+        boundaryToken = nil
     }
 }
