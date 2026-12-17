@@ -1,0 +1,4 @@
+version: 1
+bundleID: com.example.LevelCast
+# Keys from project.yml's Info.plist section, merged into the Info.plist xtool generates.
+infoPath: xtool-Info.plist

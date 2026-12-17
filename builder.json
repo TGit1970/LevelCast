@@ -9,7 +9,8 @@
   "codemagic": {},
   "bitrise": {},
   "ios": {
-    "scheme": "LevelCast"
+    "scheme": "LevelCast",
+    "configuration": "Release"
   },
   "flutter": {
     "watch": {}

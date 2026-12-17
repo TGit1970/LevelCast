@@ -3,6 +3,9 @@ xcuserdata/
 DerivedData/
 .build/
 .swiftpm/
+# xtool build output and editor config
+/xtool/
+.bsp/
 *.xcworkspace
 .DS_Store
 
