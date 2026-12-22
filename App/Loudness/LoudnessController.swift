@@ -64,6 +64,8 @@ final class LoudnessController: ObservableObject {
     private var detectedAds: [AdSegment] = []
     /// The detected stretches that are clear-cut ads (steady and far louder): these may be skipped.
     private var clearCutAds: [AdSegment] = []
+    /// Loud parts that aren't ads (music, stings, intros): turned down to the show, not listed or skipped.
+    private var loudParts: [AdSegment] = []
     private var markerTask: Task<Void, Never>?
     private var analysisTask: Task<Void, Never>?
     private var detectionTask: Task<Void, Never>?
@@ -114,6 +116,7 @@ final class LoudnessController: ObservableObject {
         detectionTask = nil
         detectedAds = []
         clearCutAds = []
+        loudParts = []
 
         episode = newEpisode
         duration = newEpisode?.duration
@@ -247,8 +250,9 @@ final class LoudnessController: ObservableObject {
                 LoudStretchDetector().detectStretches(in: profile)
             }.value
             guard let self, !Task.isCancelled, self.episode?.id == target.id else { return }
-            self.detectedAds = found.map(\.segment)
+            self.detectedAds = found.filter(\.isAd).map(\.segment)
             self.clearCutAds = found.filter(\.isClearCut).map(\.segment)
+            self.loudParts = found.filter { !$0.isAd }.map(\.segment)
             self.detectionTask = nil
             self.recompute()
         }
@@ -294,7 +298,10 @@ final class LoudnessController: ObservableObject {
             return
         }
 
-        let newPlan = planner.plan(profile: profile, ads: ads, duration: duration, settings: settings)
+        // Loud parts are turned down like ads, but aren't counted or listed as ads.
+        let parts = useDetections ? unmarked(loudParts).filter { p in !ads.contains { $0.start < p.end && $0.end > p.start } } : []
+        let leveled = AdSegment.normalize(ads + parts, duration: duration)
+        let newPlan = planner.plan(profile: profile, ads: leveled, duration: duration, settings: settings)
         plan = newPlan
         sink.setGainEnvelope(newPlan.envelope.isUnity ? nil : newPlan.envelope)
         status = (ads.isEmpty && settings.targetMode == .matchShow) ? .noAdsMarked : .active(adCount: ads.count)

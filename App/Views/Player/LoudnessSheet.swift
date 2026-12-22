@@ -34,10 +34,10 @@ struct LoudnessSheet: View {
 
                 if loudness.settings.isEnabled {
                     Section {
-                        Toggle("Find Unmarked Loud Ads", isOn: $loudness.detectsLoudStretches)
+                        Toggle("Find Loud Ads and Music", isOn: $loudness.detectsLoudStretches)
                             .onChange(of: loudness.detectsLoudStretches) { _, _ in Haptics.selection() }
                     } footer: {
-                        Text("For shows that don't mark their ads: stretches that stay clearly louder than the show for 20 seconds or more are turned down to match it. Only unmistakable ones — steady and at least 6 dB louder — are skipped by Skip Ads; the rest are just leveled, so a wrong guess only makes a loud part of the show a little quieter.")
+                        Text("For shows that don't mark their ads: anything that stays clearly louder than the show for 10 seconds or more (ads, music, intros) is turned down to match it. Ads that are steady, at least 4.5 dB louder and under 5 minutes are skipped by Skip Ads; everything else is just leveled. Ads the host reads at the show's own volume can't be found this way.")
                     }
                     levelSection
                 }

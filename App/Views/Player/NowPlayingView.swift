@@ -104,16 +104,20 @@ struct NowPlayingView: View {
         if loudness.settings.isEnabled,
            let segment = loudness.plan?.segment(at: engine.position),
            segment.kind == .ad {
-            Label(segment.gainDB < -0.5
-                  ? "Ad leveled \(Int(segment.gainDB.rounded())) dB"
-                  : "Ad detected – already matched",
-                  systemImage: "waveform.circle.fill")
-                .font(.caption.weight(.semibold))
-                .padding(.horizontal, 10).padding(.vertical, 4)
-                .background(Color.orange.opacity(0.18), in: Capsule())
-                .foregroundStyle(.orange)
-                .transition(.opacity.combined(with: .scale))
-                .accessibilityLabel("Advertisement, volume matched to the show")
+            // Loud parts (music, stings) are leveled the same way but aren't ads.
+            let isAd = loudness.ads.contains { $0.start < segment.end && $0.end > segment.start }
+            let dB = Int(segment.gainDB.rounded())
+            if isAd || segment.gainDB < -0.5 {
+                Label(!isAd ? "Loud part leveled \(dB) dB"
+                      : segment.gainDB < -0.5 ? "Ad leveled \(dB) dB" : "Ad detected – already matched",
+                      systemImage: "waveform.circle.fill")
+                    .font(.caption.weight(.semibold))
+                    .padding(.horizontal, 10).padding(.vertical, 4)
+                    .background(Color.orange.opacity(0.18), in: Capsule())
+                    .foregroundStyle(.orange)
+                    .transition(.opacity.combined(with: .scale))
+                    .accessibilityLabel(isAd ? "Advertisement, volume matched to the show" : "Loud part, volume matched to the show")
+            }
         }
     }
 

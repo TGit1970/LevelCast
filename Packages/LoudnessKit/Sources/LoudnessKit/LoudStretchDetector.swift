@@ -3,10 +3,11 @@ import Foundation
 /// Finds stretches of an episode that are clearly and steadily louder than the show around them —
 /// in practice, dynamically inserted ads, which publishers rarely mark.
 ///
-/// This works from loudness alone, so it cannot tell an ad from a loud bit of show. That is why
-/// its results are only ever *turned down* to the show's level (never skipped), and why it asks
-/// for a sustained difference: a shout or a laugh is short; an ad mixed hot stays hot for its
-/// whole length.
+/// This works from loudness alone, so it cannot tell an ad from a loud bit of show. It asks for a
+/// sustained difference before calling something an ad (a shout or a laugh is short; an ad mixed
+/// hot stays hot for its whole length), and only skippable ("clear-cut") ones may be jumped over.
+/// Shorter or livelier loud parts (music beds, stings, intros) are reported too, as loud parts
+/// that are only turned down to the show's level.
 public struct LoudStretchDetector: Equatable, Sendable {
     /// Short-term loudness is measured over this many seconds (centred), once per second.
     public var windowSeconds: Int
@@ -30,12 +31,17 @@ public struct LoudStretchDetector: Equatable, Sendable {
     public var clearCutSpreadLU: Double = 2.5
     /// … or at least this much louder with spread ≤ `tightSpreadLU` (produced spots are flat).
     public var moderateLiftLU: Double = 4.5
-    public var tightSpreadLU: Double = 1.2
+    public var tightSpreadLU: Double = 2.0
     /// After edges are snapped, a stretch must still be this long (seconds).
     public var snappedMinimumLength: TimeInterval = 15
+    /// Loud parts that don't qualify as ads are reported (for leveling) from this length (seconds).
+    public var loudPartMinimumLength: TimeInterval = 10
+    /// Ad breaks are a few minutes at most; anything longer is only leveled, never skipped,
+    /// however ad-like it sounds (a loud closing song or segment would otherwise vanish).
+    public var maximumSkippableLength: TimeInterval = 300
 
     public init(windowSeconds: Int = 8,
-                referenceRadius: Int = 300,
+                referenceRadius: Int = 600,
                 thresholdLU: Double = 3,
                 minimumLength: TimeInterval = 20,
                 maximumGap: TimeInterval = 4,
@@ -61,16 +67,29 @@ public struct LoudStretchDetector: Equatable, Sendable {
         public let spreadLU: Double?
         /// Both far louder than the show *and* ad-steady: safe enough to skip, not just level.
         public let isClearCut: Bool
+        /// Long and steady (or far louder) enough to be an ad. When false this is just a loud part
+        /// of the episode (music, a sting, a lively bit): turned down, never listed as an ad or skipped.
+        public let isAd: Bool
+
+        public init(segment: AdSegment, liftLU: Double, spreadLU: Double?, isClearCut: Bool, isAd: Bool = true) {
+            self.segment = segment
+            self.liftLU = liftLU
+            self.spreadLU = spreadLU
+            self.isClearCut = isClearCut
+            self.isAd = isAd
+        }
     }
 
+    /// Ads only (loud parts that aren't ads are left out).
     public func detect(in profile: LoudnessProfile) -> [AdSegment] {
-        detectStretches(in: profile).map(\.segment)
+        detectStretches(in: profile).filter(\.isAd).map(\.segment)
     }
 
     public func detectStretches(in profile: LoudnessProfile) -> [Stretch] {
         let hopsPerSecond = max(1, Int((1 / profile.hopDuration).rounded()))
         let seconds = profile.hopEnergies.count / hopsPerSecond
-        guard seconds >= Int(minimumLength) + windowSeconds else { return [] }
+        let shortestRun = min(minimumLength, loudPartMinimumLength)
+        guard seconds >= Int(shortestRun) + windowSeconds else { return [] }
 
         // 1. Mean K-weighted energy of each second.
         var secondEnergy = [Double](repeating: 0, count: seconds)
@@ -95,13 +114,16 @@ public struct LoudStretchDetector: Equatable, Sendable {
         }
 
         // 3. The show's local level: a running median, which ignores a few minutes of ads.
-        //    Sampled every 5 s and held, to keep this cheap on hour-long episodes.
+        //    Sampled every 5 s and held, to keep this cheap on hour-long episodes. The window keeps
+        //    its full width near the start and end (it slides inwards), so a loud intro or outro
+        //    can't make up most of it and pass for the show's level.
         guard shortTerm.contains(where: { $0 != nil }) else { return [] }
         var reference = [Double?](repeating: nil, count: seconds)
         var lastValue: Double?
         for s in 0..<seconds {
             if s % 5 == 0 {
-                let lo = max(0, s - referenceRadius), hi = min(seconds - 1, s + referenceRadius)
+                let lo = max(0, min(s - referenceRadius, seconds - 1 - 2 * referenceRadius))
+                let hi = min(seconds - 1, lo + 2 * referenceRadius)
                 lastValue = Self.median(shortTerm[lo...hi].compactMap { $0 }) ?? lastValue
             }
             reference[s] = lastValue
@@ -125,16 +147,18 @@ public struct LoudStretchDetector: Equatable, Sendable {
                 else if Double(probe - end + 1) <= maximumGap { probe += 1 }
                 else { break }
             }
-            if Double(end - s) >= minimumLength { runs.append((s, end)) }
+            if Double(end - s) >= shortestRun { runs.append((s, end)) }
             s = end
         }
 
         // 6. Snap each edge to the sharpest loudness step nearby (the short-term window blurs them).
-        // 7. Keep stretches that are either far louder than the show, or ad-steady.
+        // 7. Ads are stretches that are long enough and either far louder than the show or
+        //    ad-steady. Anything else that is still clearly loud is a loud part (leveled only).
         return runs.compactMap { run in
             let start = snapEdge(near: run.0, rising: true, energies: secondEnergy)
             let end = max(snapEdge(near: run.1, rising: false, energies: secondEnergy), start + 1)
-            guard Double(end - start) >= snappedMinimumLength else { return nil }
+            let longEnough = Double(run.1 - run.0) >= minimumLength && Double(end - start) >= snappedMinimumLength
+            guard longEnough || Double(end - start) >= loudPartMinimumLength * 0.8 else { return nil }
             guard let ref = reference[min(seconds - 1, (start + end) / 2)] else { return nil }
             let blocks = (start * blocksPerSecond)..<min(profile.blockCount, end * blocksPerSecond)
             guard let level = LoudnessMath.gatedLoudness(blockEnergies: blocks.map(profile.blockEnergy(at:))) else { return nil }
@@ -144,13 +168,13 @@ public struct LoudStretchDetector: Equatable, Sendable {
             let inner = (end - start > 4) ? (start + 1)..<(end - 1) : start..<end
             let spread = Self.spread(of: secondEnergy[inner], floor: level - 12)
             let steady = spread.map { $0 <= maximumSpreadLU } ?? false
-            guard lift >= strongLiftLU || steady else { return nil }
-            // Clear-cut (skippable): far louder and reasonably steady, or clearly louder and very steady.
-            let clearCut = spread.map { s in
+            let isAd = longEnough && (lift >= strongLiftLU || steady)
+            // Clear-cut (skippable): far louder and reasonably steady, or clearly louder and steady.
+            let clearCut = isAd && Double(end - start) <= maximumSkippableLength && (spread.map { s in
                 (lift >= strongLiftLU && s <= clearCutSpreadLU) || (lift >= moderateLiftLU && s <= tightSpreadLU)
-            } ?? false
+            } ?? false)
             return Stretch(segment: AdSegment(start: Double(start), end: Double(end), source: .loudness),
-                           liftLU: lift, spreadLU: spread, isClearCut: clearCut)
+                           liftLU: lift, spreadLU: spread, isClearCut: clearCut, isAd: isAd)
         }
     }
 

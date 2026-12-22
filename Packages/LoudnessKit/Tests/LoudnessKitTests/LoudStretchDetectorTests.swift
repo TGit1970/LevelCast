@@ -129,6 +129,44 @@ final class LoudStretchDetectorTests: XCTestCase {
         XCTAssertEqual(plan.segments.first { $0.kind == .content }?.gainDB, 0)
     }
 
+    func testSteadyAdAFewDBLouderIsSkippable() {
+        // +5 LU and ad-steady (seen in real VINCE and Timcast IRL breaks).
+        let found = LoudStretchDetector().detectStretches(in: episode(seconds: 1800, loud: [(600..<660, -15)]))
+        XCTAssertEqual(found.count, 1)
+        XCTAssertEqual(found.first?.isClearCut, true)
+    }
+
+    func testShortLoudMusicIsLeveledButNotAnAd() {
+        // A 14 s music sting, 7 LU hotter: turned down, but neither listed as an ad nor skipped.
+        let found = LoudStretchDetector().detectStretches(in: episode(seconds: 1800, loud: [(900..<914, -13)]))
+        XCTAssertEqual(found.count, 1)
+        XCTAssertEqual(found.first?.isAd, false)
+        XCTAssertEqual(found.first?.isClearCut, false)
+        XCTAssertTrue(LoudStretchDetector().detect(in: episode(seconds: 1800, loud: [(900..<914, -13)])).isEmpty)
+    }
+
+    func testHeatedArgumentIsOnlyALoudPart() {
+        let swings = (600..<690).map { s in (s..<(s + 1), s % 4 < 2 ? -13.0 : -23.0) }
+        let found = LoudStretchDetector().detectStretches(in: episode(seconds: 1800, loud: swings))
+        XCTAssertFalse(found.contains(where: \.isAd))
+        XCTAssertFalse(found.contains(where: \.isClearCut))
+    }
+
+    func testFindsALoudOutroAtTheVeryEnd() {
+        // The last 8 minutes are music 6 LU hotter (seen in a real 3-hour episode). Near the end
+        // the reference must still be mostly show, or the outro passes for the show's level.
+        let found = LoudStretchDetector().detectStretches(in: episode(seconds: 7200, loud: [(6720..<7200, -14)]))
+        XCTAssertEqual(found.count, 1)
+        XCTAssertEqual(found.first?.segment.start ?? 0, 6720, accuracy: 3)
+    }
+
+    func testVeryLongLoudStretchIsLeveledNotSkipped() {
+        let found = LoudStretchDetector().detectStretches(in: episode(seconds: 7200, loud: [(3000..<3480, -12)]))
+        XCTAssertEqual(found.count, 1)
+        XCTAssertEqual(found.first?.isAd, true)
+        XCTAssertEqual(found.first?.isClearCut, false)
+    }
+
     func testHourLongEpisodeIsFast() {
         let profile = episode(seconds: 7200, loud: [(600..<690, -14)])
         let clock = Date()
